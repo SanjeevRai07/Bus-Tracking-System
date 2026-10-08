@@ -1,52 +1,151 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
-interface Bus {
+
+type Bus = {
   id: string;
   bus_number: string;
   driver_id: string | null;
   route_id: string | null;
   capacity: number | null;
   status: string | null;
-}
+};
+
+type Driver = {
+  id: string;
+  full_name: string;
+  phone: string | null;
+  email: string;
+};
+
+type RouteItem = {
+  id: string;
+  route_name: string;
+  start_point: string;
+  end_point: string;
+};
+
+type GpsData = {
+  latitude: number;
+  longitude: number;
+  accuracy: number | null;
+  updated_at: string;
+};
 
 export default function DriverDashboard() {
   const router = useRouter();
 
-  const [email, setEmail] = useState("");
+  const [driver, setDriver] = useState<Driver | null>(null);
   const [bus, setBus] = useState<Bus | null>(null);
+  const [route, setRoute] = useState<RouteItem | null>(null);
+
+  const [gps, setGps] = useState<GpsData | null>(null);
 
   const [gpsActive, setGpsActive] = useState(false);
-  const [gpsLoading, setGpsLoading] = useState(false);
+  const [gpsStarting, setGpsStarting] = useState(false);
 
-  const [latitude, setLatitude] = useState<number | null>(null);
-  const [longitude, setLongitude] = useState<number | null>(null);
+  const [permission, setPermission] =
+    useState<string>("checking");
 
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const watchIdRef = useRef<number | null>(null);
+  const [lastGpsAttempt, setLastGpsAttempt] =
+    useState<string | null>(null);
 
-  // --------------------------------------------------
-  // CHECK LOGIN + LOAD BUS
-  // --------------------------------------------------
+  const watchIdRef = useRef<number | null>(null);
+  const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(
+    null
+  );
+
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  // ============================================================
+  // CLEANUP
+  // ============================================================
+
+  const cleanupGps = useCallback(() => {
+    if (
+      watchIdRef.current !== null &&
+      typeof navigator !== "undefined" &&
+      navigator.geolocation
+    ) {
+      navigator.geolocation.clearWatch(
+        watchIdRef.current
+      );
+
+      watchIdRef.current = null;
+    }
+
+    if (heartbeatRef.current !== null) {
+      clearInterval(heartbeatRef.current);
+      heartbeatRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
 
-    async function loadDriver() {
+    return () => {
+      mountedRef.current = false;
+      cleanupGps();
+    };
+  }, [cleanupGps]);
+
+  // ============================================================
+  // LOCATION PERMISSION
+  // ============================================================
+
+  const checkPermission = useCallback(async () => {
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.permissions
+      ) {
+        setPermission("unknown");
+        return;
+      }
+
+      const result =
+        await navigator.permissions.query({
+          name: "geolocation" as PermissionName,
+        });
+
+      if (!mountedRef.current) return;
+
+      setPermission(result.state);
+
+      result.onchange = () => {
+        if (mountedRef.current) {
+          setPermission(result.state);
+        }
+      };
+    } catch {
+      setPermission("unknown");
+    }
+  }, []);
+
+  // ============================================================
+  // LOAD DRIVER
+  // ============================================================
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadDriverData() {
       try {
         setError("");
 
         const {
           data: { user },
-          error: userError,
+          error: authError,
         } = await supabase.auth.getUser();
 
-        if (userError) {
-          throw userError;
+        if (authError) {
+          throw authError;
         }
 
         if (!user) {
@@ -56,70 +155,123 @@ export default function DriverDashboard() {
 
         if (!user.email) {
           throw new Error(
-            "Driver email is not available."
+            "Your login account does not have an email address."
           );
         }
 
-        if (mounted) {
-          setEmail(user.email);
-        }
+        // --------------------------------------------------------
+        // DRIVER
+        // --------------------------------------------------------
 
-        /*
-         * 1. Find the logged-in driver profile.
-         */
         const {
-          data: driverProfile,
+          data: driverData,
           error: driverError,
         } = await supabase
           .from("drivers")
-          .select("id,full_name,email")
-          .eq("email", user.email)
+          .select(
+            "id,full_name,phone,email"
+          )
+          .eq(
+            "email",
+            user.email
+          )
           .maybeSingle();
 
         if (driverError) {
-          throw driverError;
-        }
-
-        if (!driverProfile) {
           throw new Error(
-            "No driver profile is linked to this login email."
+            `Driver profile error: ${driverError.message}`
           );
         }
 
-        /*
-         * 2. Find the bus assigned to this driver.
-         */
+        if (!driverData) {
+          throw new Error(
+            "No driver profile found for this login email."
+          );
+        }
+
+        // --------------------------------------------------------
+        // ASSIGNED BUS
+        // --------------------------------------------------------
+
         const {
-          data: assignedBus,
+          data: busData,
           error: busError,
         } = await supabase
           .from("buses")
           .select(
             "id,bus_number,driver_id,route_id,capacity,status"
           )
-          .eq("driver_id", driverProfile.id)
+          .eq(
+            "driver_id",
+            driverData.id
+          )
+          .limit(1)
           .maybeSingle();
 
         if (busError) {
-          throw busError;
-        }
-
-        if (!assignedBus) {
           throw new Error(
-            "No bus is assigned to this driver."
+            `Bus error: ${busError.message}`
           );
         }
 
-        if (mounted) {
-          setBus(assignedBus as Bus);
+        if (!busData) {
+          throw new Error(
+            "No bus has been assigned to your driver account."
+          );
         }
+
+        // --------------------------------------------------------
+        // ROUTE
+        // --------------------------------------------------------
+
+        let routeData: RouteItem | null = null;
+
+        if (busData.route_id) {
+          const {
+            data,
+            error: routeError,
+          } = await supabase
+            .from("routes")
+            .select(
+              "id,route_name,start_point,end_point"
+            )
+            .eq(
+              "id",
+              busData.route_id
+            )
+            .maybeSingle();
+
+          if (routeError) {
+            throw new Error(
+              `Route error: ${routeError.message}`
+            );
+          }
+
+          routeData = data as RouteItem | null;
+        }
+
+        if (!cancelled) {
+          setDriver(
+            driverData as Driver
+          );
+
+          setBus(
+            busData as Bus
+          );
+
+          setRoute(routeData);
+
+          setPermission("checking");
+        }
+
+        await checkPermission();
       } catch (err) {
         console.error(
-          "Driver dashboard loading error:",
+          "Driver dashboard error:",
           err
         );
 
-        if (mounted) {
+        if (!cancelled) {
           setError(
             err instanceof Error
               ? err.message
@@ -129,359 +281,483 @@ export default function DriverDashboard() {
       }
     }
 
-    loadDriver();
+    loadDriverData();
 
     return () => {
-      mounted = false;
-
-      if (watchIdRef.current !== null) {
-        navigator.geolocation.clearWatch(
-          watchIdRef.current
-        );
-        watchIdRef.current = null;
-      }
+      cancelled = true;
     };
-  }, [router]);
-  // --------------------------------------------------
-  // SAVE LOCATION TO SUPABASE
-  // --------------------------------------------------
+  }, [router, checkPermission]);
+
+  // ============================================================
+  // GPS ERROR
+  // ============================================================
+
+  function getGpsError(
+    error: GeolocationPositionError
+  ) {
+    if (
+      error.code ===
+      error.PERMISSION_DENIED
+    ) {
+      return "Location permission denied. Allow Location permission in the browser.";
+    }
+
+    if (
+      error.code ===
+      error.POSITION_UNAVAILABLE
+    ) {
+      return "Your device could not determine the current location. Turn ON GPS/Location and try again.";
+    }
+
+    if (
+      error.code ===
+      error.TIMEOUT
+    ) {
+      return "GPS took too long to respond. Please keep Location/GPS ON and try again.";
+    }
+
+    return "Unable to access your device GPS.";
+  }
+
+  // ============================================================
+  // SAVE LOCATION
+  // ============================================================
 
   async function saveLocation(
-    lat: number,
-    lng: number
+    position: GeolocationPosition
   ) {
     if (!bus) {
       setError(
         "No bus is assigned to this driver."
       );
+
       return false;
     }
+
+    if (savingRef.current) {
+      return false;
+    }
+
+    const latitude =
+      Number(position.coords.latitude);
+
+    const longitude =
+      Number(position.coords.longitude);
+
+    const accuracy =
+      Number(position.coords.accuracy);
 
     if (
-      !Number.isFinite(lat) ||
-      !Number.isFinite(lng)
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude)
     ) {
       setError(
-        "Invalid GPS coordinates received."
+        "Device returned invalid GPS coordinates."
       );
+
       return false;
     }
 
-    const timestamp =
-      new Date().toISOString();
+    savingRef.current = true;
 
-    /*
-     * Primary write.
-     */
-    const { error: upsertError } =
-      await supabase
+    try {
+      const updatedAt =
+        new Date().toISOString();
+
+      /*
+       * First try UPDATE.
+       *
+       * This does not depend on an upsert conflict target.
+       */
+
+      const {
+        data: updatedRows,
+        error: updateError,
+      } = await supabase
         .from("live_locations")
-        .upsert(
-          {
+        .update({
+          latitude,
+          longitude,
+          updated_at: updatedAt,
+        })
+        .eq(
+          "bus_id",
+          bus.id
+        )
+        .select("bus_id");
+
+      if (updateError) {
+        throw new Error(
+          `GPS update failed: ${updateError.message}`
+        );
+      }
+
+      /*
+       * If no row existed, create one.
+       */
+
+      if (
+        !updatedRows ||
+        updatedRows.length === 0
+      ) {
+        const {
+          error: insertError,
+        } = await supabase
+          .from("live_locations")
+          .insert({
             bus_id: bus.id,
-            latitude: lat,
-            longitude: lng,
-            updated_at: timestamp,
+            latitude,
+            longitude,
+            updated_at: updatedAt,
+          });
+
+        if (insertError) {
+          throw new Error(
+            `GPS insert failed: ${insertError.message}`
+          );
+        }
+      }
+
+      /*
+       * Update Driver UI immediately.
+       */
+
+      if (mountedRef.current) {
+        setGps({
+          latitude,
+          longitude,
+          accuracy:
+            Number.isFinite(accuracy)
+              ? accuracy
+              : null,
+          updated_at: updatedAt,
+        });
+
+        setGpsActive(true);
+        setGpsStarting(false);
+        setLastGpsAttempt(updatedAt);
+
+        setMessage(
+          "GPS is live. Location is being shared with Admin and Students."
+        );
+
+        setError("");
+      }
+
+      return true;
+    } catch (err) {
+      console.error(
+        "GPS save error:",
+        err
+      );
+
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Could not save GPS location."
+        );
+
+        setGpsStarting(false);
+      }
+
+      return false;
+    } finally {
+      savingRef.current = false;
+    }
+  }
+
+  // ============================================================
+  // GET CURRENT LOCATION
+  // ============================================================
+
+  const requestCurrentLocation =
+    useCallback(
+      () => {
+        return new Promise<boolean>(
+          (resolve) => {
+            if (
+              typeof navigator ===
+                "undefined" ||
+              !navigator.geolocation
+            ) {
+              setError(
+                "This browser does not support GPS location."
+              );
+
+              resolve(false);
+              return;
+            }
+
+            setLastGpsAttempt(
+              new Date().toISOString()
+            );
+
+            navigator.geolocation.getCurrentPosition(
+              async (position) => {
+                const result =
+                  await saveLocation(
+                    position
+                  );
+
+                resolve(result);
+              },
+              (geoError) => {
+                console.error(
+                  "Current GPS error:",
+                  geoError
+                );
+
+                if (
+                  mountedRef.current
+                ) {
+                  setGpsStarting(
+                    false
+                  );
+
+                  setGpsActive(
+                    false
+                  );
+
+                  setError(
+                    getGpsError(
+                      geoError
+                    )
+                  );
+                }
+
+                resolve(false);
+              },
+              {
+                enableHighAccuracy:
+                  true,
+
+                maximumAge: 0,
+
+                timeout: 30000,
+              }
+            );
+          }
+        );
+      },
+      [bus]
+    );
+
+  // ============================================================
+  // START GPS
+  // ============================================================
+
+  const startGPS = useCallback(
+    async () => {
+      setError("");
+      setMessage("");
+
+      if (!bus) {
+        setError(
+          "Bus information is not loaded yet."
+        );
+
+        return;
+      }
+
+      if (
+        typeof navigator ===
+          "undefined" ||
+        !navigator.geolocation
+      ) {
+        setError(
+          "GPS is not supported by this browser."
+        );
+
+        return;
+      }
+
+      if (
+        watchIdRef.current !== null
+      ) {
+        setMessage(
+          "GPS tracking is already running."
+        );
+
+        return;
+      }
+
+      setGpsStarting(true);
+
+      /*
+       * STEP 1
+       * Get an immediate GPS position.
+       */
+
+      const firstLocation =
+        await requestCurrentLocation();
+
+      if (!firstLocation) {
+        setGpsStarting(false);
+        return;
+      }
+
+      /*
+       * STEP 2
+       * Start continuous browser GPS watch.
+       */
+
+      const watchId =
+        navigator.geolocation.watchPosition(
+          async (position) => {
+            console.log(
+              "GPS WATCH:",
+              position.coords.latitude,
+              position.coords.longitude
+            );
+
+            await saveLocation(
+              position
+            );
+          },
+          (geoError) => {
+            console.error(
+              "GPS watch error:",
+              geoError
+            );
+
+            if (
+              mountedRef.current
+            ) {
+              setGpsActive(false);
+              setGpsStarting(false);
+
+              setError(
+                getGpsError(
+                  geoError
+                )
+              );
+            }
           },
           {
-            onConflict: "bus_id",
+            enableHighAccuracy:
+              true,
+
+            maximumAge: 0,
+
+            timeout: 30000,
           }
         );
 
-    /*
-     * Fallback for an older DB where bus_id is not unique.
-     */
-    if (upsertError) {
-      console.warn(
-        "live_locations upsert failed; using update/insert fallback:",
-        upsertError
-      );
+      watchIdRef.current =
+        watchId;
 
-      const {
-        data: existingLocation,
-        error: lookupError,
-      } = await supabase
-        .from("live_locations")
-        .select("bus_id")
-        .eq("bus_id", bus.id)
-        .maybeSingle();
+      /*
+       * STEP 3
+       * Periodic GPS heartbeat.
+       *
+       * Some browsers/devices don't fire
+       * watchPosition frequently enough.
+       *
+       * Every 10 seconds we ask the device
+       * for the latest location.
+       */
 
-      if (lookupError) {
-        setError(
-          `GPS database error: ${lookupError.message}`
+      heartbeatRef.current =
+        setInterval(() => {
+          requestCurrentLocation();
+        }, 10000);
+
+      if (mountedRef.current) {
+        setGpsActive(true);
+        setGpsStarting(false);
+
+        setMessage(
+          "Live GPS tracking started successfully."
         );
-        return false;
       }
+    },
+    [
+      bus,
+      requestCurrentLocation,
+      saveLocation,
+    ]
+  );
 
-      if (existingLocation) {
-        const { error: updateError } =
-          await supabase
-            .from("live_locations")
-            .update({
-              latitude: lat,
-              longitude: lng,
-              updated_at: timestamp,
-            })
-            .eq("bus_id", bus.id);
-
-        if (updateError) {
-          setError(
-            `GPS update error: ${updateError.message}`
-          );
-          return false;
-        }
-      } else {
-        const { error: insertError } =
-          await supabase
-            .from("live_locations")
-            .insert({
-              bus_id: bus.id,
-              latitude: lat,
-              longitude: lng,
-              updated_at: timestamp,
-            });
-
-        if (insertError) {
-          setError(
-            `GPS insert error: ${insertError.message}`
-          );
-          return false;
-        }
-      }
-    }
-
-    /*
-     * Verify the row from the same authenticated session.
-     * This is the key diagnostic/fix:
-     * if the driver can write but cannot read the row,
-     * the remote dashboards cannot read it either.
-     */
-    const {
-      data: savedLocation,
-      error: verifyError,
-    } = await supabase
-      .from("live_locations")
-      .select(
-        "bus_id,latitude,longitude,updated_at"
-      )
-      .eq("bus_id", bus.id)
-      .maybeSingle();
-
-    if (verifyError) {
-      setError(
-        `GPS verification error: ${verifyError.message}`
-      );
-      return false;
-    }
-
-    if (!savedLocation) {
-      setError(
-        "GPS was sent but the live_locations row is not readable. Run the live_locations RLS SQL provided below."
-      );
-      return false;
-    }
-
-    setLatitude(
-      Number(savedLocation.latitude)
-    );
-    setLongitude(
-      Number(savedLocation.longitude)
-    );
-
-    setGpsActive(true);
-    setGpsLoading(false);
-
-    setMessage(
-      "Live GPS location is being shared with Admin and Students."
-    );
-
-    setError("");
-
-    return true;
-  }
-  // --------------------------------------------------
-  // START GPS
-  // --------------------------------------------------
-
-  function startGPS() {
-    setError("");
-    setMessage("");
-
-    if (!bus) {
-      setError(
-        "Bus information is not loaded yet."
-      );
-      return;
-    }
-
-    if (!navigator.geolocation) {
-      setError(
-        "Geolocation is not supported by this browser."
-      );
-      return;
-    }
-
-    if (watchIdRef.current !== null) {
-      return;
-    }
-
-    setGpsLoading(true);
-
-    /*
-     * Get a location immediately so Admin/Student
-     * do not have to wait for the first watch event.
-     */
-    navigator.geolocation.getCurrentPosition(
-      async (position) => {
-        const saved = await saveLocation(
-          position.coords.latitude,
-          position.coords.longitude
-        );
-
-        if (!saved) {
-          setGpsLoading(false);
-          return;
-        }
-
-        /*
-         * Continue streaming location updates.
-         */
-        watchIdRef.current =
-          navigator.geolocation.watchPosition(
-            async (nextPosition) => {
-              await saveLocation(
-                nextPosition.coords.latitude,
-                nextPosition.coords.longitude
-              );
-            },
-            (geoError) => {
-              console.error(
-                "GPS watch error:",
-                geoError
-              );
-
-              setGpsLoading(false);
-              setGpsActive(false);
-
-              if (geoError.code === 1) {
-                setError(
-                  "Location permission denied. Please allow location access."
-                );
-              } else if (geoError.code === 2) {
-                setError(
-                  "Your current location could not be detected."
-                );
-              } else if (geoError.code === 3) {
-                setError(
-                  "GPS request timed out."
-                );
-              } else {
-                setError(
-                  "Unable to access GPS."
-                );
-              }
-            },
-            {
-              enableHighAccuracy: true,
-              maximumAge: 5000,
-              timeout: 15000,
-            }
-          );
-      },
-      (geoError) => {
-        console.error(
-          "Initial GPS error:",
-          geoError
-        );
-
-        setGpsLoading(false);
-        setGpsActive(false);
-
-        if (geoError.code === 1) {
-          setError(
-            "Location permission denied. Please allow location access."
-          );
-        } else if (geoError.code === 2) {
-          setError(
-            "Your current location could not be detected."
-          );
-        } else if (geoError.code === 3) {
-          setError(
-            "GPS request timed out."
-          );
-        } else {
-          setError(
-            "Unable to access GPS."
-          );
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 0,
-        timeout: 15000,
-      }
-    );
-  }
-  // --------------------------------------------------
+  // ============================================================
   // STOP GPS
-  // --------------------------------------------------
+  // ============================================================
 
-  async function stopGPS() {
-    if (watchIdRef.current !== null) {
-      navigator.geolocation.clearWatch(
-        watchIdRef.current
-      );
+  const stopGPS =
+    useCallback(async () => {
+      cleanupGps();
 
-      watchIdRef.current = null;
-    }
+      if (bus) {
+        const {
+          error: deleteError,
+        } = await supabase
+          .from("live_locations")
+          .delete()
+          .eq(
+            "bus_id",
+            bus.id
+          );
 
-    if (bus) {
-      const {
-        error: deleteError,
-      } = await supabase
-        .from("live_locations")
-        .delete()
-        .eq("bus_id", bus.id);
+        if (deleteError) {
+          console.error(
+            "GPS cleanup error:",
+            deleteError
+          );
+        }
+      }
 
-      if (deleteError) {
-        console.error(
-          "Could not remove remote live location:",
-          deleteError
+      if (mountedRef.current) {
+        setGpsActive(false);
+        setGpsStarting(false);
+        setGps(null);
+
+        setMessage(
+          "GPS sharing stopped."
         );
       }
-    }
+    }, [bus, cleanupGps]);
 
-    setGpsActive(false);
-    setGpsLoading(false);
-
-    setLatitude(null);
-    setLongitude(null);
-
-    setMessage(
-      "GPS sharing stopped."
-    );
-  }
-  // --------------------------------------------------
+  // ============================================================
   // LOGOUT
-  // --------------------------------------------------
+  // ============================================================
 
   async function handleLogout() {
-    stopGPS();
+    cleanupGps();
+
+    if (bus) {
+      await supabase
+        .from("live_locations")
+        .delete()
+        .eq(
+          "bus_id",
+          bus.id
+        );
+    }
 
     await supabase.auth.signOut();
 
-    router.replace("/driver/login");
+    router.replace(
+      "/driver/login"
+    );
   }
 
-  // --------------------------------------------------
+  // ============================================================
   // LOADING
-  // --------------------------------------------------
+  // ============================================================
 
   if (!bus && !error) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-slate-100">
-        <div className="rounded-2xl bg-white px-8 py-6 shadow-lg">
-          <p className="font-semibold text-[#005BAC]">
+      <main className="flex min-h-screen items-center justify-center bg-slate-100 px-5">
+        <div className="w-full max-w-md rounded-3xl bg-white p-10 text-center shadow-lg">
+          <div className="text-5xl">
+            🚌
+          </div>
+
+          <h1 className="mt-4 text-2xl font-black text-[#005BAC]">
+            AJU Smart Bus
+          </h1>
+
+          <p className="mt-2 text-sm text-slate-500">
             Loading driver dashboard...
           </p>
         </div>
@@ -489,253 +765,501 @@ export default function DriverDashboard() {
     );
   }
 
-  // --------------------------------------------------
+  // ============================================================
   // DASHBOARD
-  // --------------------------------------------------
+  // ============================================================
 
   return (
-    <main className="min-h-screen bg-slate-100">
+    <main className="min-h-screen bg-slate-100 text-slate-900">
+      {/* ========================================================
+          HEADER
+      ======================================================== */}
 
-      {/* HEADER */}
-      <header className="bg-[#005BAC] px-6 py-5 text-white shadow-md">
-        <div className="mx-auto flex max-w-7xl items-center justify-between">
-
+      <header className="sticky top-0 z-50 bg-[#005BAC] px-5 py-5 text-white shadow-lg">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-bold">
-              AJU Smart Bus
-            </h1>
-
-            <p className="text-sm text-blue-100">
-              Driver Dashboard
+            <p className="text-xs font-black tracking-[0.2em] text-blue-100">
+              AJU SMART BUS
             </p>
+
+            <h1 className="mt-1 text-2xl font-black">
+              Driver Dashboard
+            </h1>
           </div>
 
           <button
+            type="button"
             onClick={handleLogout}
-            className="rounded-xl bg-white px-6 py-3 font-semibold text-[#005BAC] shadow transition hover:bg-blue-50"
+            className="rounded-xl bg-white px-5 py-2.5 font-bold text-[#005BAC] shadow transition hover:bg-blue-50"
           >
             Logout
           </button>
-
         </div>
       </header>
 
-      {/* MAIN */}
-      <div className="mx-auto max-w-7xl px-6 py-8">
+      <div className="mx-auto max-w-7xl px-5 py-8">
+        {/* ======================================================
+            DRIVER
+        ====================================================== */}
 
-        {/* WELCOME */}
-        <section className="rounded-2xl bg-white p-7 shadow-sm">
+        <section className="rounded-3xl bg-white p-7 shadow-sm">
+          <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
+            <div>
+              <p className="text-xs font-black uppercase tracking-widest text-[#005BAC]">
+                Driver Account
+              </p>
 
-          <p className="text-sm font-semibold text-[#005BAC]">
-            DRIVER ACCOUNT
-          </p>
+              <h2 className="mt-2 text-3xl font-black text-slate-800">
+                Welcome,{" "}
+                {driver?.full_name ||
+                  "Driver"}{" "}
+                👋
+              </h2>
 
-          <h2 className="mt-2 text-3xl font-bold text-slate-800">
-            Welcome, Driver 👋
-          </h2>
+              <p className="mt-2 text-slate-500">
+                {driver?.email}
+              </p>
+            </div>
 
-          <p className="mt-2 text-slate-500">
-            {email}
-          </p>
+            <div
+              className={`w-fit rounded-full px-5 py-2.5 text-sm font-black ${
+                gpsActive
+                  ? "bg-green-100 text-green-700"
+                  : "bg-slate-100 text-slate-600"
+              }`}
+            >
+              <span
+                className={`mr-2 inline-block h-2.5 w-2.5 rounded-full ${
+                  gpsActive
+                    ? "animate-pulse bg-green-500"
+                    : "bg-slate-400"
+                }`}
+              />
 
+              {gpsActive
+                ? "GPS LIVE"
+                : "GPS OFFLINE"}
+            </div>
+          </div>
         </section>
 
-        {/* ERROR */}
+        {/* ======================================================
+            ERROR
+        ====================================================== */}
+
         {error && (
-          <div className="mt-5 rounded-xl border border-red-200 bg-red-50 px-5 py-4 font-medium text-red-600">
-            ⚠️ {error}
-          </div>
+          <section className="mt-5 rounded-2xl border border-red-200 bg-red-50 p-5">
+            <p className="font-black text-red-700">
+              ⚠️ GPS Error
+            </p>
+
+            <p className="mt-1 text-sm leading-6 text-red-600">
+              {error}
+            </p>
+          </section>
         )}
 
-        {/* SUCCESS */}
+        {/* ======================================================
+            MESSAGE
+        ====================================================== */}
+
         {message && !error && (
-          <div className="mt-5 rounded-xl border border-green-200 bg-green-50 px-5 py-4 font-medium text-green-700">
-            ✓ {message}
-          </div>
+          <section className="mt-5 rounded-2xl border border-green-200 bg-green-50 p-5">
+            <div className="flex items-start gap-3">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-green-500 font-black text-white">
+                ✓
+              </span>
+
+              <div>
+                <p className="font-black text-green-700">
+                  {message}
+                </p>
+
+                {gpsActive && (
+                  <p className="mt-1 text-xs font-semibold text-green-600">
+                    Your location is being sent to the live tracking system.
+                  </p>
+                )}
+              </div>
+            </div>
+          </section>
         )}
 
-        {/* CARDS */}
-        <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-3">
+        {/* ======================================================
+            BUS / ROUTE
+        ====================================================== */}
 
-          {/* MY BUS */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          {/* BUS */}
 
+          <section className="rounded-3xl border border-slate-200 bg-white p-7 shadow-sm">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-100 text-3xl">
               🚌
             </div>
 
-            <h3 className="mt-5 text-xl font-bold text-[#005BAC]">
-              My Bus
+            <p className="mt-5 text-xs font-black uppercase tracking-widest text-slate-400">
+              Assigned Bus
+            </p>
+
+            <h3 className="mt-2 text-4xl font-black text-[#005BAC]">
+              {bus?.bus_number ||
+                "No Bus"}
             </h3>
 
-            <p className="mt-2 text-lg font-semibold text-slate-700">
-              {bus?.bus_number ?? "No Bus"}
-            </p>
+            <div className="mt-5 grid grid-cols-2 gap-4">
+              <div className="rounded-2xl bg-slate-50 p-4">
+                <p className="text-xs font-bold text-slate-400">
+                  Capacity
+                </p>
 
-            <p className="mt-1 text-slate-500">
-              {bus?.route_id ? "Assigned Route" : "Route not assigned"}
-            </p>
-
-            <div className="mt-5">
-              <span className="rounded-full bg-green-100 px-4 py-2 text-sm font-semibold text-green-700">
-                ● {bus?.status ?? "Active"}
-              </span>
-            </div>
-
-          </div>
-
-          {/* LIVE GPS */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-
-            <div className="flex items-center justify-between">
-
-              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-green-100 text-3xl">
-                📍
+                <p className="mt-1 text-lg font-black text-slate-800">
+                  {bus?.capacity ??
+                    "—"}
+                </p>
               </div>
 
-              {gpsActive && (
-                <span className="flex items-center gap-2 rounded-full bg-green-100 px-4 py-2 text-sm font-bold text-green-700">
-                  <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-green-500" />
-                  LIVE
-                </span>
-              )}
+              <div className="rounded-2xl bg-slate-50 p-4">
+                <p className="text-xs font-bold text-slate-400">
+                  Status
+                </p>
 
+                <p className="mt-1 text-lg font-black capitalize text-slate-800">
+                  {bus?.status ||
+                    "Active"}
+                </p>
+              </div>
             </div>
-
-            <h3 className="mt-5 text-xl font-bold text-[#005BAC]">
-              Live GPS
-            </h3>
-
-            <p className="mt-2 text-slate-500">
-              Share your live bus location with students and admin.
-            </p>
-
-            {!gpsActive ? (
-              <button
-                onClick={startGPS}
-                disabled={gpsLoading}
-                className="mt-5 w-full rounded-xl bg-[#005BAC] px-5 py-3.5 font-bold text-white shadow transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {gpsLoading ? "Starting GPS..." : "📍 Start GPS"}
-              </button>
-            ) : (
-              <button
-                onClick={stopGPS}
-                className="mt-5 w-full rounded-xl bg-red-500 px-5 py-3.5 font-bold text-white shadow transition hover:bg-red-600"
-              >
-                ⛔ Stop GPS
-              </button>
-            )}
-
-          </div>
+          </section>
 
           {/* ROUTE */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
 
+          <section className="rounded-3xl border border-slate-200 bg-white p-7 shadow-sm">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-purple-100 text-3xl">
               🗺️
             </div>
 
-            <h3 className="mt-5 text-xl font-bold text-[#005BAC]">
-              My Route
-            </h3>
-
-            <p className="mt-2 text-lg font-semibold text-slate-700">
-              {bus?.route_id ? "Assigned Route" : "AJU Route"}
+            <p className="mt-5 text-xs font-black uppercase tracking-widest text-slate-400">
+              Assigned Route
             </p>
 
-            <div className="mt-5 rounded-xl bg-blue-50 px-4 py-3">
-              <p className="text-sm font-semibold text-[#005BAC]">
-                University Bus Route
-              </p>
-            </div>
+            <h3 className="mt-2 text-2xl font-black text-[#005BAC]">
+              {route?.route_name ||
+                "Route not assigned"}
+            </h3>
 
-          </div>
+            {route && (
+              <div className="mt-5 grid grid-cols-2 gap-4">
+                <div className="rounded-2xl bg-slate-50 p-4">
+                  <p className="text-xs font-bold text-slate-400">
+                    FROM
+                  </p>
 
+                  <p className="mt-1 text-sm font-black text-slate-700">
+                    {route.start_point}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl bg-slate-50 p-4">
+                  <p className="text-xs font-bold text-slate-400">
+                    TO
+                  </p>
+
+                  <p className="mt-1 text-sm font-black text-slate-700">
+                    {route.end_point}
+                  </p>
+                </div>
+              </div>
+            )}
+          </section>
         </div>
 
-        {/* GPS DETAILS */}
-        <section className="mt-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        {/* ======================================================
+            GPS CONTROL
+        ====================================================== */}
 
-          <h3 className="text-xl font-bold text-slate-800">
-            GPS Information
-          </h3>
+        <section className="mt-6 overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
+          <div className="bg-gradient-to-r from-[#005BAC] to-[#0074D9] p-7 text-white">
+            <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
+              <div>
+                <p className="text-xs font-black tracking-[0.2em] text-blue-100">
+                  LIVE LOCATION
+                </p>
 
-          <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+                <h2 className="mt-2 text-3xl font-black">
+                  Driver GPS Tracking
+                </h2>
 
-            <div className="rounded-xl bg-slate-50 p-5">
-              <p className="text-sm text-slate-500">
-                GPS Status
-              </p>
+                <p className="mt-2 max-w-2xl text-sm leading-6 text-blue-100">
+                  Start GPS to send your current bus location to the AJU Smart Bus system.
+                </p>
+              </div>
 
-              <p
-                className={`mt-2 text-lg font-bold ${
+              <div
+                className={`w-fit rounded-full px-5 py-3 text-sm font-black ${
                   gpsActive
-                    ? "text-green-600"
-                    : "text-slate-600"
+                    ? "bg-green-400 text-green-950"
+                    : "bg-white/15 text-white"
                 }`}
               >
-                {gpsActive ? "● Live" : "○ Offline"}
+                <span
+                  className={`mr-2 inline-block h-2.5 w-2.5 rounded-full ${
+                    gpsActive
+                      ? "animate-pulse bg-green-800"
+                      : "bg-white"
+                  }`}
+                />
+
+                {gpsActive
+                  ? "LOCATION SHARING"
+                  : "LOCATION OFF"}
+              </div>
+            </div>
+          </div>
+
+          <div className="p-7">
+            {/* PERMISSION */}
+
+            <div className="flex flex-col gap-4 rounded-2xl bg-slate-50 p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+                  Browser Location Permission
+                </p>
+
+                <p className="mt-1 text-lg font-black capitalize text-slate-800">
+                  {permission}
+                </p>
+              </div>
+
+              <div
+                className={`h-4 w-4 rounded-full ${
+                  permission ===
+                  "granted"
+                    ? "bg-green-500"
+                    : permission ===
+                      "denied"
+                    ? "bg-red-500"
+                    : "bg-yellow-500"
+                }`}
+              />
+            </div>
+
+            {/* BUTTON */}
+
+            {!gpsActive ? (
+              <button
+                type="button"
+                onClick={startGPS}
+                disabled={
+                  gpsStarting
+                }
+                className="mt-6 w-full rounded-2xl bg-[#005BAC] px-6 py-5 text-lg font-black text-white shadow-lg transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {gpsStarting
+                  ? "📡 Connecting to GPS..."
+                  : "📍 Start Live GPS"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={stopGPS}
+                className="mt-6 w-full rounded-2xl bg-red-500 px-6 py-5 text-lg font-black text-white shadow-lg transition hover:bg-red-600"
+              >
+                ⛔ Stop Live GPS
+              </button>
+            )}
+
+            {/* INFO */}
+
+            <div className="mt-5 rounded-2xl border border-blue-100 bg-blue-50 p-5">
+              <p className="font-black text-[#005BAC]">
+                How it works
+              </p>
+
+              <p className="mt-2 text-sm leading-6 text-slate-600">
+                Your device GPS → Driver Dashboard → Supabase →
+                Admin Dashboard + Student Dashboard.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* ======================================================
+            CURRENT LOCATION
+        ====================================================== */}
+
+        <section className="mt-6 rounded-3xl border border-slate-200 bg-white p-7 shadow-sm">
+          <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+            <div>
+              <h2 className="text-2xl font-black text-slate-800">
+                Current GPS Location
+              </h2>
+
+              <p className="mt-1 text-sm text-slate-500">
+                Latest coordinates received from your device.
               </p>
             </div>
 
-            <div className="rounded-xl bg-slate-50 p-5">
-              <p className="text-sm text-slate-500">
+            {gpsActive && (
+              <span className="w-fit rounded-full bg-green-100 px-4 py-2 text-xs font-black text-green-700">
+                ● LIVE
+              </span>
+            )}
+          </div>
+
+          <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {/* LATITUDE */}
+
+            <div className="rounded-2xl bg-slate-50 p-5">
+              <p className="text-xs font-black uppercase tracking-wider text-slate-400">
                 Latitude
               </p>
 
-              <p className="mt-2 font-bold text-slate-700">
-                {latitude !== null
-                  ? latitude.toFixed(6)
+              <p className="mt-2 break-all text-xl font-black text-slate-800">
+                {gps
+                  ? gps.latitude.toFixed(
+                      6
+                    )
                   : "--"}
               </p>
             </div>
 
-            <div className="rounded-xl bg-slate-50 p-5">
-              <p className="text-sm text-slate-500">
+            {/* LONGITUDE */}
+
+            <div className="rounded-2xl bg-slate-50 p-5">
+              <p className="text-xs font-black uppercase tracking-wider text-slate-400">
                 Longitude
               </p>
 
-              <p className="mt-2 font-bold text-slate-700">
-                {longitude !== null
-                  ? longitude.toFixed(6)
+              <p className="mt-2 break-all text-xl font-black text-slate-800">
+                {gps
+                  ? gps.longitude.toFixed(
+                      6
+                    )
                   : "--"}
               </p>
             </div>
 
-          </div>
+            {/* ACCURACY */}
 
-        </section>
+            <div className="rounded-2xl bg-slate-50 p-5">
+              <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+                Accuracy
+              </p>
 
-        {/* TRIP STATUS */}
-        <section className="mt-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-
-          <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-
-            <div>
-              <h3 className="text-xl font-bold text-slate-800">
-                Trip Status
-              </h3>
-
-              <p className="mt-1 text-slate-500">
-                Current status of your bus trip.
+              <p className="mt-2 text-xl font-black text-slate-800">
+                {gps?.accuracy !==
+                null &&
+                gps?.accuracy !==
+                  undefined
+                  ? `${Math.round(
+                      gps.accuracy
+                    )} m`
+                  : "--"}
               </p>
             </div>
 
-            <span
-              className={`w-fit rounded-full px-5 py-2 font-semibold ${
-                gpsActive
-                  ? "bg-green-100 text-green-700"
-                  : "bg-yellow-100 text-yellow-700"
-              }`}
-            >
-              {gpsActive ? "GPS Active" : "Ready"}
-            </span>
+            {/* LAST UPDATE */}
 
+            <div className="rounded-2xl bg-slate-50 p-5">
+              <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+                Last Update
+              </p>
+
+              <p className="mt-2 text-lg font-black text-slate-800">
+                {gps
+                  ? new Date(
+                      gps.updated_at
+                    ).toLocaleTimeString(
+                      [],
+                      {
+                        hour: "2-digit",
+                        minute:
+                          "2-digit",
+                        second:
+                          "2-digit",
+                      }
+                    )
+                  : "--"}
+              </p>
+            </div>
           </div>
 
+          {/* COORDINATE DISPLAY */}
+
+          {gps && (
+            <div className="mt-5 rounded-2xl bg-slate-900 p-5 text-white">
+              <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+                Coordinates Being Sent
+              </p>
+
+              <p className="mt-2 break-all text-lg font-black">
+                {gps.latitude.toFixed(
+                  6
+                )}
+                {" , "}
+                {gps.longitude.toFixed(
+                  6
+                )}
+              </p>
+            </div>
+          )}
         </section>
 
+        {/* ======================================================
+            SYSTEM STATUS
+        ====================================================== */}
+
+        <section className="mt-6 grid gap-4 md:grid-cols-3">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+              Driver
+            </p>
+
+            <p className="mt-2 font-black text-slate-800">
+              {driver?.full_name ||
+                "--"}
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+              Assigned Bus
+            </p>
+
+            <p className="mt-2 font-black text-[#005BAC]">
+              {bus?.bus_number ||
+                "--"}
+            </p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <p className="text-xs font-black uppercase tracking-wider text-slate-400">
+              GPS System
+            </p>
+
+            <p
+              className={`mt-2 font-black ${
+                gpsActive
+                  ? "text-green-600"
+                  : "text-slate-600"
+              }`}
+            >
+              {gpsActive
+                ? "● Connected"
+                : "○ Not Connected"}
+            </p>
+          </div>
+        </section>
+
+        {/* ======================================================
+            FOOTER
+        ====================================================== */}
+
+        <footer className="py-8 text-center">
+          <p className="text-xs font-semibold text-slate-400">
+            AJU Smart Bus Tracking System • Driver GPS
+          </p>
+        </footer>
       </div>
     </main>
   );
