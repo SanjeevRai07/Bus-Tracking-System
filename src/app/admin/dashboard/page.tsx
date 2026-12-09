@@ -55,7 +55,6 @@ type LiveBus = {
 // CONFIG
 // ============================================================
 
-// Location is considered live for 3 minutes.
 const LIVE_TIMEOUT_MS = 3 * 60 * 1000;
 
 // ============================================================
@@ -66,49 +65,36 @@ function isLocationLive(
   updatedAt: string,
   now: number
 ): boolean {
-  const timestamp =
-    new Date(updatedAt).getTime();
+  const timestamp = new Date(updatedAt).getTime();
 
   if (!Number.isFinite(timestamp)) {
     return false;
   }
 
   return (
-    now - timestamp <=
-    LIVE_TIMEOUT_MS
+    now - timestamp <= LIVE_TIMEOUT_MS &&
+    now >= timestamp - 5000
   );
 }
 
-function formatTime(
-  value: string
-): string {
+function formatTime(value: string): string {
   const date = new Date(value);
 
-  if (
-    Number.isNaN(
-      date.getTime()
-    )
-  ) {
+  if (Number.isNaN(date.getTime())) {
     return "Unknown";
   }
 
-  return date.toLocaleTimeString(
-    [],
-    {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    }
-  );
+  return date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function getStatusClass(
   status: string | null
 ): string {
-  const value =
-    (
-      status ?? ""
-    ).toLowerCase();
+  const value = (status ?? "").toLowerCase();
 
   if (
     value === "active" ||
@@ -140,219 +126,146 @@ export default function AdminDashboard() {
   // STATE
   // ----------------------------------------------------------
 
-  const [buses, setBuses] =
-    useState<Bus[]>([]);
+  const [buses, setBuses] = useState<Bus[]>([]);
+  const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [routes, setRoutes] = useState<RouteItem[]>([]);
+  const [locations, setLocations] = useState<LiveLocation[]>([]);
 
-  const [drivers, setDrivers] =
-    useState<Driver[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
+  const [now, setNow] = useState(() => Date.now());
 
-  const [routes, setRoutes] =
-    useState<RouteItem[]>([]);
-
-  const [locations, setLocations] =
-    useState<LiveLocation[]>([]);
-
-  const [loading, setLoading] =
-    useState(true);
-
-  const [refreshing, setRefreshing] =
-    useState(false);
-
-  const [error, setError] =
-    useState("");
-
-  const [now, setNow] =
-    useState(() => Date.now());
-
-  const requestInFlightRef =
-    useRef(false);
+  const requestInFlightRef = useRef(false);
 
   // ----------------------------------------------------------
   // LOAD DASHBOARD DATA
   // ----------------------------------------------------------
 
-  const loadDashboardData =
-    useCallback(
-      async (
-        showLoading = false
-      ) => {
-        if (
-          requestInFlightRef.current
-        ) {
+  const loadDashboardData = useCallback(
+    async (showLoading = false) => {
+      if (requestInFlightRef.current) {
+        return;
+      }
+
+      requestInFlightRef.current = true;
+
+      if (showLoading) {
+        setLoading(true);
+      }
+
+      try {
+        setError("");
+
+        // Check authentication
+        const {
+          data: { session },
+          error: sessionError,
+        } = await supabase.auth.getSession();
+
+        if (sessionError) {
+          throw new Error(
+            `Authentication check failed: ${sessionError.message}`
+          );
+        }
+
+        if (!session?.user) {
+          router.replace("/admin/login");
           return;
         }
 
-        requestInFlightRef.current =
-          true;
-
-        if (showLoading) {
-          setLoading(true);
-        }
-
-        try {
-          setError("");
-
-          // Check authentication
-          const {
-            data: {
-              session,
-            },
-            error: sessionError,
-          } =
-            await supabase.auth.getSession();
-
-          if (sessionError) {
-            throw new Error(
-              `Authentication check failed: ${sessionError.message}`
-            );
-          }
-
-          if (!session?.user) {
-            router.replace(
-              "/admin/login"
-            );
-            return;
-          }
-
-          // Load everything together
-          const [
-            busesResult,
-            driversResult,
-            routesResult,
-            locationsResult,
-          ] = await Promise.all([
-            // BUSES
-            supabase
-              .from("buses")
-              .select(
-                "id,bus_number,driver_id,route_id,capacity,status"
-              )
-              .order(
-                "bus_number",
-                {
-                  ascending: true,
-                }
-              ),
-
-            // DRIVERS
-            supabase
-              .from("drivers")
-              .select(
-                "id,full_name"
-              )
-              .order(
-                "full_name",
-                {
-                  ascending: true,
-                }
-              ),
-
-            // ROUTES
-            supabase
-              .from("routes")
-              .select(
-                "id,route_name"
-              )
-              .order(
-                "route_name",
-                {
-                  ascending: true,
-                }
-              ),
-
-            // LIVE GPS
-            supabase
-              .from(
-                "live_locations"
-              )
-              .select(
-                "bus_id,latitude,longitude,updated_at"
-              ),
-          ]);
-
-          // Check errors
-          if (busesResult.error) {
-            throw busesResult.error;
-          }
-
-          if (driversResult.error) {
-            throw driversResult.error;
-          }
-
-          if (routesResult.error) {
-            throw routesResult.error;
-          }
-
-          if (
-            locationsResult.error
-          ) {
-            throw locationsResult.error;
-          }
-
-          // Store buses
-          setBuses(
-            (busesResult.data ??
-              []) as Bus[]
-          );
-
-          // Store drivers
-          setDrivers(
-            (driversResult.data ??
-              []) as Driver[]
-          );
-
-          // Store routes
-          setRoutes(
-            (routesResult.data ??
-              []) as RouteItem[]
-          );
-
-          // Store GPS locations
-          setLocations(
-            (
-              locationsResult.data ??
-              []
-            ).map(
-              (location) => ({
-                bus_id:
-                  location.bus_id,
-
-                latitude:
-                  Number(
-                    location.latitude
-                  ),
-
-                longitude:
-                  Number(
-                    location.longitude
-                  ),
-
-                updated_at:
-                  location.updated_at,
-              })
+        // Load dashboard data
+        const [
+          busesResult,
+          driversResult,
+          routesResult,
+          locationsResult,
+        ] = await Promise.all([
+          // BUSES
+          supabase
+            .from("buses")
+            .select(
+              "id,bus_number,driver_id,route_id,capacity,status"
             )
-          );
-        } catch (err) {
-          console.error(
-            "ADMIN DASHBOARD ERROR:",
-            err
-          );
+            .order("bus_number", {
+              ascending: true,
+            }),
 
-          const message =
-            err instanceof Error
-              ? err.message
-              : "Unable to load dashboard data.";
+          // DRIVERS
+          supabase
+            .from("drivers")
+            .select("id,full_name")
+            .order("full_name", {
+              ascending: true,
+            }),
 
-          setError(message);
-        } finally {
-          requestInFlightRef.current =
-            false;
+          // ROUTES
+          supabase
+            .from("routes")
+            .select("id,route_name")
+            .order("route_name", {
+              ascending: true,
+            }),
 
-          setLoading(false);
+          // LIVE GPS
+          supabase
+            .from("live_locations")
+            .select(
+              "bus_id,latitude,longitude,updated_at"
+            ),
+        ]);
+
+        // Check errors
+        if (busesResult.error) {
+          throw busesResult.error;
         }
-      },
-      [router]
-    );
+
+        if (driversResult.error) {
+          throw driversResult.error;
+        }
+
+        if (routesResult.error) {
+          throw routesResult.error;
+        }
+
+        if (locationsResult.error) {
+          throw locationsResult.error;
+        }
+
+        // Store buses
+        setBuses((busesResult.data ?? []) as Bus[]);
+
+        // Store drivers
+        setDrivers((driversResult.data ?? []) as Driver[]);
+
+        // Store routes
+        setRoutes((routesResult.data ?? []) as RouteItem[]);
+
+        // Store GPS locations
+        setLocations(
+          (locationsResult.data ?? []).map((location) => ({
+            bus_id: location.bus_id,
+            latitude: Number(location.latitude),
+            longitude: Number(location.longitude),
+            updated_at: location.updated_at,
+          }))
+        );
+      } catch (err) {
+        console.error("ADMIN DASHBOARD ERROR:", err);
+
+        const message =
+          err instanceof Error
+            ? err.message
+            : "Unable to load dashboard data.";
+
+        setError(message);
+      } finally {
+        requestInFlightRef.current = false;
+        setLoading(false);
+      }
+    },
+    [router]
+  );
 
   // ----------------------------------------------------------
   // INITIAL LOAD
@@ -367,28 +280,17 @@ export default function AdminDashboard() {
   // ----------------------------------------------------------
 
   useEffect(() => {
-    // Update live/offline status
-    // every 5 seconds.
-    const clockTimer =
-      window.setInterval(() => {
-        setNow(Date.now());
-      }, 5000);
+    const clockTimer = window.setInterval(() => {
+      setNow(Date.now());
+    }, 5000);
 
-    // Backup database sync.
-    // Realtime remains primary.
-    const pollTimer =
-      window.setInterval(() => {
-        loadDashboardData(false);
-      }, 5000);
+    const pollTimer = window.setInterval(() => {
+      loadDashboardData(false);
+    }, 5000);
 
     return () => {
-      window.clearInterval(
-        clockTimer
-      );
-
-      window.clearInterval(
-        pollTimer
-      );
+      window.clearInterval(clockTimer);
+      window.clearInterval(pollTimer);
     };
   }, [loadDashboardData]);
 
@@ -397,132 +299,83 @@ export default function AdminDashboard() {
   // ----------------------------------------------------------
 
   useEffect(() => {
-    const channel =
-      supabase
-        .channel(
-          "admin-live-gps"
-        )
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "live_locations",
-          },
-          (payload) => {
-            console.log(
-              "ADMIN REALTIME GPS:",
-              payload
-            );
+    const channel = supabase
+      .channel("admin-live-gps")
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "live_locations",
+        },
+        (payload) => {
+          console.log("ADMIN REALTIME GPS:", payload);
 
-            const newRow =
-              payload.new as Partial<LiveLocation>;
+          const newRow =
+            payload.new as Partial<LiveLocation>;
 
-            const oldRow =
-              payload.old as Partial<LiveLocation>;
+          const oldRow =
+            payload.old as Partial<LiveLocation>;
 
-            const busId =
-              newRow.bus_id ??
-              oldRow.bus_id;
+          const busId =
+            newRow.bus_id ?? oldRow.bus_id;
 
-            if (!busId) {
-              return;
-            }
-
-            // DELETE
-            if (
-              payload.eventType ===
-              "DELETE"
-            ) {
-              setLocations(
-                (current) =>
-                  current.filter(
-                    (location) =>
-                      location.bus_id !==
-                      busId
-                  )
-              );
-
-              return;
-            }
-
-            // INSERT / UPDATE
-            if (
-              newRow.latitude ===
-                undefined ||
-              newRow.longitude ===
-                undefined ||
-              !newRow.updated_at
-            ) {
-              return;
-            }
-
-            const nextLocation: LiveLocation =
-              {
-                bus_id: busId,
-
-                latitude:
-                  Number(
-                    newRow.latitude
-                  ),
-
-                longitude:
-                  Number(
-                    newRow.longitude
-                  ),
-
-                updated_at:
-                  newRow.updated_at,
-              };
-
-            setLocations(
-              (current) => {
-                const existingIndex =
-                  current.findIndex(
-                    (location) =>
-                      location.bus_id ===
-                      busId
-                  );
-
-                // New bus location
-                if (
-                  existingIndex ===
-                  -1
-                ) {
-                  return [
-                    ...current,
-                    nextLocation,
-                  ];
-                }
-
-                // Existing bus location
-                return current.map(
-                  (
-                    location,
-                    index
-                  ) =>
-                    index ===
-                    existingIndex
-                      ? nextLocation
-                      : location
-                );
-              }
-            );
+          if (!busId) {
+            return;
           }
-        )
-        .subscribe(
-          (status) => {
-            console.log(
-              "ADMIN REALTIME STATUS:",
-              status
+
+          // DELETE
+          if (payload.eventType === "DELETE") {
+            setLocations((current) =>
+              current.filter(
+                (location) => location.bus_id !== busId
+              )
             );
+
+            return;
           }
-        );
+
+          // INSERT / UPDATE
+          if (
+            newRow.latitude === undefined ||
+            newRow.longitude === undefined ||
+            !newRow.updated_at
+          ) {
+            return;
+          }
+
+          const nextLocation: LiveLocation = {
+            bus_id: busId,
+            latitude: Number(newRow.latitude),
+            longitude: Number(newRow.longitude),
+            updated_at: newRow.updated_at,
+          };
+
+          setLocations((current) => {
+            const existingIndex = current.findIndex(
+              (location) => location.bus_id === busId
+            );
+
+            // New bus location
+            if (existingIndex === -1) {
+              return [...current, nextLocation];
+            }
+
+            // Existing bus location
+            return current.map((location, index) =>
+              index === existingIndex
+                ? nextLocation
+                : location
+            );
+          });
+        }
+      )
+      .subscribe((status) => {
+        console.log("ADMIN REALTIME STATUS:", status);
+      });
 
     return () => {
-      supabase.removeChannel(
-        channel
-      );
+      supabase.removeChannel(channel);
     };
   }, []);
 
@@ -531,35 +384,25 @@ export default function AdminDashboard() {
   // ----------------------------------------------------------
 
   useEffect(() => {
-    const channel =
-      supabase
-        .channel(
-          "admin-buses"
-        )
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "buses",
-          },
-          () => {
-            loadDashboardData(false);
-          }
-        )
-        .subscribe(
-          (status) => {
-            console.log(
-              "ADMIN BUS REALTIME:",
-              status
-            );
-          }
-        );
+    const channel = supabase
+      .channel("admin-buses")
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "buses",
+        },
+        () => {
+          loadDashboardData(false);
+        }
+      )
+      .subscribe((status) => {
+        console.log("ADMIN BUS REALTIME:", status);
+      });
 
     return () => {
-      supabase.removeChannel(
-        channel
-      );
+      supabase.removeChannel(channel);
     };
   }, [loadDashboardData]);
 
@@ -567,155 +410,116 @@ export default function AdminDashboard() {
   // MAP LOOKUP MAPS
   // ----------------------------------------------------------
 
-  const driversMap =
-    useMemo(() => {
-      return new Map(
-        drivers.map(
-          (driver) => [
-            driver.id,
-            driver,
-          ]
-        )
-      );
-    }, [drivers]);
+  const driversMap = useMemo(() => {
+    return new Map(
+      drivers.map((driver) => [
+        driver.id,
+        driver,
+      ])
+    );
+  }, [drivers]);
 
-  const routesMap =
-    useMemo(() => {
-      return new Map(
-        routes.map(
-          (route) => [
-            route.id,
-            route,
-          ]
-        )
-      );
-    }, [routes]);
+  const routesMap = useMemo(() => {
+    return new Map(
+      routes.map((route) => [
+        route.id,
+        route,
+      ])
+    );
+  }, [routes]);
 
-  const locationsMap =
-    useMemo(() => {
-      return new Map(
-        locations.map(
-          (location) => [
-            location.bus_id,
-            location,
-          ]
-        )
-      );
-    }, [locations]);
+  const locationsMap = useMemo(() => {
+    return new Map(
+      locations.map((location) => [
+        location.bus_id,
+        location,
+      ])
+    );
+  }, [locations]);
 
   // ----------------------------------------------------------
-  // LIVE BUS LIST
+  // MAP BUS LIST
   // ----------------------------------------------------------
 
-  const liveBuses =
-    useMemo<LiveBus[]>(() => {
-      return buses
-        .map((bus) => {
-          const location =
-            locationsMap.get(
-              bus.id
-            );
+  const liveBuses = useMemo<LiveBus[]>(() => {
+    return buses
+      .map((bus) => {
+        const location = locationsMap.get(bus.id);
 
-          // No GPS data
-          if (!location) {
-            return null;
-          }
+        // No GPS record
+        if (!location) {
+          return null;
+        }
 
-          // GPS data too old
-          if (
-            !isLocationLive(
-              location.updated_at,
-              now
-            )
-          ) {
-            return null;
-          }
+        const latitude = Number(location.latitude);
+        const longitude = Number(location.longitude);
 
-          const driver =
-            bus.driver_id
-              ? driversMap.get(
-                  bus.driver_id
-                )
-              : undefined;
+        // Validate coordinates
+        if (
+          !Number.isFinite(latitude) ||
+          !Number.isFinite(longitude) ||
+          latitude < -90 ||
+          latitude > 90 ||
+          longitude < -180 ||
+          longitude > 180
+        ) {
+          return null;
+        }
 
-          const route =
-            bus.route_id
-              ? routesMap.get(
-                  bus.route_id
-                )
-              : undefined;
+        const driver = bus.driver_id
+          ? driversMap.get(bus.driver_id)
+          : undefined;
 
-          return {
-            id: bus.id,
+        const route = bus.route_id
+          ? routesMap.get(bus.route_id)
+          : undefined;
 
-            busNumber:
-              bus.bus_number,
-
-            latitude:
-              Number(
-                location.latitude
-              ),
-
-            longitude:
-              Number(
-                location.longitude
-              ),
-
-            driverName:
-              driver?.full_name ??
-              null,
-
-            routeName:
-              route?.route_name ??
-              null,
-
-            updatedAt:
-              location.updated_at,
-          };
-        })
-        .filter(
-          (
-            bus
-          ): bus is LiveBus =>
-            bus !== null
-        );
-    }, [
-      buses,
-      locationsMap,
-      driversMap,
-      routesMap,
-      now,
-    ]);
+        return {
+          id: bus.id,
+          busNumber: bus.bus_number,
+          latitude,
+          longitude,
+          driverName: driver?.full_name ?? null,
+          routeName: route?.route_name ?? null,
+          updatedAt: location.updated_at,
+        };
+      })
+      .filter(
+        (bus): bus is LiveBus => bus !== null
+      );
+  }, [
+    buses,
+    locationsMap,
+    driversMap,
+    routesMap,
+  ]);
 
   // ----------------------------------------------------------
   // STATISTICS
   // ----------------------------------------------------------
 
-  const totalBuses =
-    buses.length;
+  const totalBuses = buses.length;
 
-  const activeBuses =
-    buses.filter((bus) => {
-      const status =
-        (
-          bus.status ?? ""
-        ).toLowerCase();
+  const activeBuses = buses.filter((bus) => {
+    const status = (bus.status ?? "").toLowerCase();
 
-      return (
-        status === "active" ||
-        status === "running" ||
-        status === "available"
-      );
-    }).length;
+    return (
+      status === "active" ||
+      status === "running" ||
+      status === "available"
+    );
+  }).length;
 
-  const totalDrivers =
-    drivers.length;
+  const totalDrivers = drivers.length;
 
-  const totalRoutes =
-    routes.length;
+  const totalRoutes = routes.length;
 
-  const liveBusCount =
-    liveBuses.length;
+  // IMPORTANT:
+  // Count all buses with valid GPS coordinates.
+  // This makes the number match the map markers.
+  // This count does not confirm that the GPS is currently fresh.
+
+  const liveBusCount = liveBuses.length;
 
   // ----------------------------------------------------------
   // REFRESH
@@ -724,9 +528,7 @@ export default function AdminDashboard() {
   async function handleRefresh() {
     setRefreshing(true);
 
-    await loadDashboardData(
-      false
-    );
+    await loadDashboardData(false);
 
     setRefreshing(false);
   }
@@ -738,9 +540,7 @@ export default function AdminDashboard() {
   async function handleLogout() {
     await supabase.auth.signOut();
 
-    router.replace(
-      "/admin/login"
-    );
+    router.replace("/admin/login");
   }
 
   // ----------------------------------------------------------
@@ -775,9 +575,7 @@ export default function AdminDashboard() {
     <main className="min-h-screen bg-slate-100 px-5 py-7 lg:px-8">
       <div className="mx-auto max-w-7xl">
 
-        {/* ================================================== */}
         {/* HEADER */}
-        {/* ================================================== */}
 
         <header className="mb-8 flex flex-col gap-5 md:flex-row md:items-end md:justify-between">
           <div>
@@ -803,24 +601,16 @@ export default function AdminDashboard() {
 
             <button
               type="button"
-              onClick={
-                handleRefresh
-              }
-              disabled={
-                refreshing
-              }
+              onClick={handleRefresh}
+              disabled={refreshing}
               className="rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {refreshing
-                ? "Refreshing..."
-                : "↻ Refresh"}
+              {refreshing ? "Refreshing..." : "↻ Refresh"}
             </button>
 
             <button
               type="button"
-              onClick={
-                handleLogout
-              }
+              onClick={handleLogout}
               className="rounded-xl bg-red-50 px-4 py-2.5 text-sm font-bold text-red-600 transition hover:bg-red-100"
             >
               Logout
@@ -829,9 +619,7 @@ export default function AdminDashboard() {
           </div>
         </header>
 
-        {/* ================================================== */}
         {/* ERROR */}
-        {/* ================================================== */}
 
         {error && (
           <div className="mb-6 rounded-2xl border border-red-200 bg-red-50 p-5">
@@ -853,13 +641,10 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {/* ================================================== */}
         {/* STATS */}
-        {/* ================================================== */}
 
         <section className="grid gap-5 sm:grid-cols-2 xl:grid-cols-5">
 
-          {/* TOTAL BUSES */}
           <StatCard
             icon="🚌"
             label="Total Buses"
@@ -869,7 +654,6 @@ export default function AdminDashboard() {
             iconClass="bg-blue-50"
           />
 
-          {/* ACTIVE BUSES */}
           <StatCard
             icon="✅"
             label="Active Buses"
@@ -880,7 +664,6 @@ export default function AdminDashboard() {
             valueClass="text-green-600"
           />
 
-          {/* DRIVERS */}
           <StatCard
             icon="👨‍✈️"
             label="Total Drivers"
@@ -890,7 +673,6 @@ export default function AdminDashboard() {
             iconClass="bg-purple-50"
           />
 
-          {/* ROUTES */}
           <StatCard
             icon="🛣️"
             label="Total Routes"
@@ -900,12 +682,11 @@ export default function AdminDashboard() {
             iconClass="bg-orange-50"
           />
 
-          {/* LIVE BUSES */}
           <StatCard
             icon="📍"
-            label="Live Buses"
+            label="Buses on Map"
             value={liveBusCount}
-            badge="LIVE"
+            badge="GPS"
             badgeClass="bg-emerald-50 text-emerald-700"
             iconClass="bg-emerald-50"
             valueClass="text-emerald-600"
@@ -913,9 +694,7 @@ export default function AdminDashboard() {
 
         </section>
 
-        {/* ================================================== */}
         {/* LIVE MAP */}
-        {/* ================================================== */}
 
         <section className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
 
@@ -946,26 +725,22 @@ export default function AdminDashboard() {
               </p>
 
               <p className="text-xs font-bold text-slate-500">
-                buses live
+                buses with GPS location
               </p>
             </div>
 
           </div>
 
           <div className="overflow-hidden rounded-2xl">
-
             <LiveMap
               buses={liveBuses}
               heightClassName="h-[620px]"
             />
-
           </div>
 
         </section>
 
-        {/* ================================================== */}
         {/* BUS OVERVIEW */}
-        {/* ================================================== */}
 
         <section className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
 
@@ -1035,127 +810,104 @@ export default function AdminDashboard() {
                 </thead>
 
                 <tbody>
+                  {buses.map((bus) => {
+                    const driver = bus.driver_id
+                      ? driversMap.get(bus.driver_id)
+                      : undefined;
 
-                  {buses.map(
-                    (bus) => {
-                      const driver =
-                        bus.driver_id
-                          ? driversMap.get(
-                              bus.driver_id
-                            )
-                          : undefined;
+                    const route = bus.route_id
+                      ? routesMap.get(bus.route_id)
+                      : undefined;
 
-                      const route =
-                        bus.route_id
-                          ? routesMap.get(
-                              bus.route_id
-                            )
-                          : undefined;
+                    const location = locationsMap.get(bus.id);
 
-                      const location =
-                        locationsMap.get(
-                          bus.id
-                        );
+                    const live = Boolean(
+                      location &&
+                      isLocationLive(
+                        location.updated_at,
+                        now
+                      )
+                    );
 
-                      const live =
-                        Boolean(
-                          location &&
-                            isLocationLive(
-                              location.updated_at,
-                              now
-                            )
-                        );
+                    return (
+                      <tr
+                        key={bus.id}
+                        className="border-b border-slate-100 last:border-0"
+                      >
 
-                      return (
-                        <tr
-                          key={
-                            bus.id
-                          }
-                          className="border-b border-slate-100 last:border-0"
-                        >
+                        {/* BUS */}
 
-                          {/* BUS */}
-                          <td className="px-3 py-5">
-                            <span className="font-black text-[#005BAC]">
-                              {bus.bus_number}
-                            </span>
-                          </td>
+                        <td className="px-3 py-5">
+                          <span className="font-black text-[#005BAC]">
+                            {bus.bus_number}
+                          </span>
+                        </td>
 
-                          {/* DRIVER */}
-                          <td className="px-3 py-5 text-sm font-semibold text-slate-700">
-                            {driver?.full_name ??
-                              "Not assigned"}
-                          </td>
+                        {/* DRIVER */}
 
-                          {/* ROUTE */}
-                          <td className="px-3 py-5 text-sm font-semibold text-slate-700">
-                            {route?.route_name ??
-                              "Not assigned"}
-                          </td>
+                        <td className="px-3 py-5 text-sm font-semibold text-slate-700">
+                          {driver?.full_name ?? "Not assigned"}
+                        </td>
 
-                          {/* CAPACITY */}
-                          <td className="px-3 py-5 text-sm font-semibold text-slate-600">
-                            {bus.capacity ??
-                              "—"}
-                          </td>
+                        {/* ROUTE */}
 
-                          {/* STATUS */}
-                          <td className="px-3 py-5">
+                        <td className="px-3 py-5 text-sm font-semibold text-slate-700">
+                          {route?.route_name ?? "Not assigned"}
+                        </td>
 
-                            <span
-                              className={`rounded-full px-3 py-1 text-xs font-bold ${getStatusClass(
-                                bus.status
-                              )}`}
-                            >
-                              {bus.status ??
-                                "Unknown"}
-                            </span>
+                        {/* CAPACITY */}
 
-                          </td>
+                        <td className="px-3 py-5 text-sm font-semibold text-slate-600">
+                          {bus.capacity ?? "—"}
+                        </td>
 
-                          {/* GPS */}
-                          <td className="px-3 py-5">
+                        {/* STATUS */}
+
+                        <td className="px-3 py-5">
+                          <span
+                            className={`rounded-full px-3 py-1 text-xs font-bold ${getStatusClass(
+                              bus.status
+                            )}`}
+                          >
+                            {bus.status ?? "Unknown"}
+                          </span>
+                        </td>
+
+                        {/* GPS */}
+
+                        <td className="px-3 py-5">
+                          <span
+                            className={`inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-bold ${
+                              live
+                                ? "bg-green-100 text-green-700"
+                                : "bg-slate-100 text-slate-500"
+                            }`}
+                          >
 
                             <span
-                              className={`inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-bold ${
+                              className={`h-2 w-2 rounded-full ${
                                 live
-                                  ? "bg-green-100 text-green-700"
-                                  : "bg-slate-100 text-slate-500"
+                                  ? "animate-pulse bg-green-500"
+                                  : "bg-slate-400"
                               }`}
-                            >
+                            />
 
-                              <span
-                                className={`h-2 w-2 rounded-full ${
-                                  live
-                                    ? "animate-pulse bg-green-500"
-                                    : "bg-slate-400"
-                                }`}
-                              />
+                            {live ? "LIVE" : "OFFLINE"}
 
-                              {live
-                                ? "LIVE"
-                                : "OFFLINE"}
+                          </span>
+                        </td>
 
-                            </span>
+                        {/* LAST UPDATE */}
 
-                          </td>
+                        <td className="px-3 py-5 text-xs font-medium text-slate-500">
+                          {location
+                            ? formatTime(location.updated_at)
+                            : "—"}
+                        </td>
 
-                          {/* TIME */}
-                          <td className="px-3 py-5 text-xs font-medium text-slate-500">
-
-                            {location
-                              ? formatTime(
-                                  location.updated_at
-                                )
-                              : "—"}
-
-                          </td>
-
-                        </tr>
-                      );
-                    }
-                  )}
-
+                      </tr>
+                    );
+                  })}
                 </tbody>
 
               </table>

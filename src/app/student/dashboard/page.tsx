@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
@@ -144,7 +145,10 @@ export default function StudentDashboard() {
           .from("live_locations")
           .select(
             "bus_id,latitude,longitude,updated_at"
-          ),
+          )
+          .order("updated_at", {
+            ascending: false,
+          }),
       ]);
 
       if (busesResult.error) {
@@ -344,6 +348,76 @@ export default function StudentDashboard() {
   }, []);
 
   // ============================================================
+  // FALLBACK LIVE LOCATION POLLING
+  // Refreshes location every 5 seconds.
+  // Works even if Supabase Realtime is unavailable.
+  // ============================================================
+
+  useEffect(() => {
+    let active = true;
+    let requestInProgress = false;
+
+    const refreshLiveLocations = async () => {
+      if (requestInProgress) return;
+
+      requestInProgress = true;
+
+      try {
+        const { data, error: locationError } =
+          await supabase
+            .from("live_locations")
+            .select(
+              "bus_id,latitude,longitude,updated_at"
+            )
+            .order("updated_at", {
+              ascending: false,
+            });
+
+        if (locationError) {
+          throw locationError;
+        }
+
+        if (active) {
+          const latestLocations = (
+            data ?? []
+          ).map((row) => ({
+            bus_id: row.bus_id,
+            latitude: Number(row.latitude),
+            longitude: Number(row.longitude),
+            updated_at: row.updated_at,
+          })) as LiveLocation[];
+
+          setLocations(latestLocations);
+        }
+      } catch (pollError) {
+        console.error(
+          "Student live location refresh error:",
+          pollError
+        );
+      } finally {
+        requestInProgress = false;
+      }
+    };
+
+    // Fetch immediately.
+    void refreshLiveLocations();
+
+    // Then fetch every 5 seconds.
+    const intervalId = window.setInterval(() => {
+      if (
+        document.visibilityState === "visible"
+      ) {
+        void refreshLiveLocations();
+      }
+    }, 5000);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, []);
+
+  // ============================================================
   // LIVE BUS DATA
   // ============================================================
 
@@ -514,9 +588,7 @@ export default function StudentDashboard() {
 
   return (
     <main className="min-h-screen bg-slate-100 text-slate-900">
-      {/* ======================================================
-          HEADER
-      ====================================================== */}
+      {/* HEADER */}
 
       <header className="sticky top-0 z-50 border-b border-slate-200 bg-white/95 shadow-sm backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4">
@@ -560,9 +632,7 @@ export default function StudentDashboard() {
       </header>
 
       <div className="mx-auto max-w-7xl px-5 py-8">
-        {/* ====================================================
-            HERO
-        ==================================================== */}
+        {/* HERO */}
 
         <section className="overflow-hidden rounded-[2rem] bg-gradient-to-r from-[#005BAC] via-[#006BC7] to-[#0074D9] p-7 text-white shadow-xl">
           <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
@@ -602,9 +672,7 @@ export default function StudentDashboard() {
           </div>
         </section>
 
-        {/* ====================================================
-            ERROR
-        ==================================================== */}
+        {/* ERROR */}
 
         {error && (
           <div className="mt-6 rounded-2xl border border-red-200 bg-red-50 p-5">
@@ -618,9 +686,7 @@ export default function StudentDashboard() {
           </div>
         )}
 
-        {/* ====================================================
-            STATS
-        ==================================================== */}
+        {/* STATS */}
 
         <div className="mt-6 grid gap-5 sm:grid-cols-3">
           <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
@@ -666,9 +732,7 @@ export default function StudentDashboard() {
           </div>
         </div>
 
-        {/* ====================================================
-            LIVE MAP
-        ==================================================== */}
+        {/* LIVE MAP */}
 
         <section className="mt-6 rounded-[2rem] border border-slate-200 bg-white p-6 shadow-sm">
           <div className="mb-5 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
@@ -700,9 +764,7 @@ export default function StudentDashboard() {
           />
         </section>
 
-        {/* ====================================================
-            LIVE BUS CARDS
-        ==================================================== */}
+        {/* LIVE BUS CARDS */}
 
         <section className="mt-6">
           <div className="mb-5">
@@ -926,9 +988,7 @@ export default function StudentDashboard() {
           )}
         </section>
 
-        {/* ====================================================
-            ROUTES
-        ==================================================== */}
+        {/* ROUTES */}
 
         <section className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
           <div className="mb-5">
@@ -1001,9 +1061,7 @@ export default function StudentDashboard() {
           )}
         </section>
 
-        {/* ====================================================
-            FOOTER
-        ==================================================== */}
+        {/* FOOTER */}
 
         <div className="mt-8 pb-6 text-center">
           <p className="text-xs font-semibold text-slate-400">

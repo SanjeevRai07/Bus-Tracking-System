@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useEffect, useState } from "react";
@@ -12,24 +13,23 @@ import {
 
 import "leaflet/dist/leaflet.css";
 
-interface BusLocation {
+interface LiveBus {
   id: string;
-  bus_id: string;
+  bus_number: string;
   latitude: number;
   longitude: number;
+  driverName: string | null;
+  driverPhone: string | null;
+  routeName: string | null;
+  startPoint: string | null;
+  endPoint: string | null;
+  capacity: number | null;
+  status: string | null;
   updated_at: string;
-
-  bus?: {
-    id: string;
-    bus_number: string;
-    driver_name: string;
-    route: string;
-    status: string;
-  };
 }
 
 interface StudentLiveMapProps {
-  locations: BusLocation[];
+  buses: LiveBus[];
 }
 
 /* =========================================
@@ -91,6 +91,13 @@ function MapCenter({
   const map = useMap();
 
   useEffect(() => {
+    if (
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude)
+    ) {
+      return;
+    }
+
     map.setView([latitude, longitude], 12, {
       animate: true,
     });
@@ -104,9 +111,23 @@ function MapCenter({
 ========================================= */
 
 export default function StudentLiveMap({
-  locations,
+  buses,
 }: StudentLiveMapProps) {
-  const firstBus = locations[0];
+  const validBuses = buses.filter((bus) => {
+    const latitude = Number(bus.latitude);
+    const longitude = Number(bus.longitude);
+
+    return (
+      Number.isFinite(latitude) &&
+      Number.isFinite(longitude) &&
+      latitude >= -90 &&
+      latitude <= 90 &&
+      longitude >= -180 &&
+      longitude <= 180
+    );
+  });
+
+  const firstBus = validBuses[0];
 
   const [center, setCenter] = useState<[number, number]>([
     firstBus?.latitude ?? 22.8046,
@@ -116,11 +137,11 @@ export default function StudentLiveMap({
   useEffect(() => {
     if (firstBus) {
       setCenter([
-        firstBus.latitude,
-        firstBus.longitude,
+        Number(firstBus.latitude),
+        Number(firstBus.longitude),
       ]);
     }
-  }, [firstBus]);
+  }, [firstBus?.latitude, firstBus?.longitude]);
 
   return (
     <div className="relative overflow-hidden rounded-[24px] border border-slate-200 bg-white shadow-[0_12px_40px_rgba(15,23,42,0.10)]">
@@ -132,6 +153,7 @@ export default function StudentLiveMap({
       <div className="absolute left-5 right-5 top-5 z-[1000] flex items-center justify-between">
 
         {/* LIVE STATUS */}
+
         <div className="flex items-center gap-3 rounded-2xl border border-white/60 bg-white/95 px-4 py-3 shadow-lg backdrop-blur">
 
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-100 text-xl">
@@ -145,10 +167,18 @@ export default function StudentLiveMap({
 
             <div className="mt-0.5 flex items-center gap-1.5">
 
-              <span className="h-2 w-2 animate-pulse rounded-full bg-green-500" />
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  validBuses.length > 0
+                    ? "animate-pulse bg-green-500"
+                    : "bg-amber-500"
+                }`}
+              />
 
-              <span className="text-xs font-semibold text-green-600">
-                GPS Connected
+              <span className="text-xs font-semibold text-slate-600">
+                {validBuses.length > 0
+                  ? "Location Available"
+                  : "Waiting for Location"}
               </span>
 
             </div>
@@ -157,6 +187,7 @@ export default function StudentLiveMap({
         </div>
 
         {/* BUS COUNT */}
+
         <div className="rounded-2xl border border-white/60 bg-white/95 px-5 py-3 text-center shadow-lg backdrop-blur">
 
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
@@ -164,7 +195,7 @@ export default function StudentLiveMap({
           </p>
 
           <p className="text-2xl font-black text-[#005BAC]">
-            {locations.length}
+            {validBuses.length}
           </p>
 
         </div>
@@ -183,14 +214,15 @@ export default function StudentLiveMap({
           scrollWheelZoom={true}
           zoomControl={true}
           className="h-full w-full"
+          style={{ height: "100%", width: "100%" }}
         >
 
           <MapResizeFix />
 
           {firstBus && (
             <MapCenter
-              latitude={firstBus.latitude}
-              longitude={firstBus.longitude}
+              latitude={Number(firstBus.latitude)}
+              longitude={Number(firstBus.longitude)}
             />
           )}
 
@@ -203,13 +235,13 @@ export default function StudentLiveMap({
               BUS MARKERS
           ================================= */}
 
-          {locations.map((location) => (
+          {validBuses.map((bus) => (
 
             <Marker
-              key={location.id}
+              key={bus.id}
               position={[
-                location.latitude,
-                location.longitude,
+                Number(bus.latitude),
+                Number(bus.longitude),
               ]}
               icon={busIcon}
             >
@@ -229,11 +261,11 @@ export default function StudentLiveMap({
                     <div>
 
                       <h3 className="font-bold text-[#005BAC]">
-                        {location.bus?.bus_number ?? "AJU Bus"}
+                        {bus.bus_number}
                       </h3>
 
                       <p className="text-xs text-slate-500">
-                        {location.bus?.route ?? "AJU Route"}
+                        {bus.routeName ?? "AJU Route"}
                       </p>
 
                     </div>
@@ -262,35 +294,83 @@ export default function StudentLiveMap({
 
                   <div className="space-y-2 text-sm">
 
-                    <div className="flex justify-between">
+                    <div className="flex justify-between gap-3">
                       <span className="text-slate-500">
                         Driver
                       </span>
 
+                      <span className="text-right font-semibold text-slate-700">
+                        {bus.driverName ?? "Driver"}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-3">
+                      <span className="text-slate-500">
+                        Phone
+                      </span>
+
+                      <span className="text-right font-semibold text-slate-700">
+                        {bus.driverPhone ?? "Not Available"}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-3">
+                      <span className="text-slate-500">
+                        Route
+                      </span>
+
+                      <span className="text-right font-semibold text-slate-700">
+                        {bus.routeName ?? "AJU Route"}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-3">
+                      <span className="text-slate-500">
+                        From
+                      </span>
+
+                      <span className="text-right font-semibold text-slate-700">
+                        {bus.startPoint ?? "—"}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-3">
+                      <span className="text-slate-500">
+                        To
+                      </span>
+
+                      <span className="text-right font-semibold text-slate-700">
+                        {bus.endPoint ?? "—"}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-3">
+                      <span className="text-slate-500">
+                        Capacity
+                      </span>
+
                       <span className="font-semibold text-slate-700">
-                        {location.bus?.driver_name ?? "Driver"}
+                        {bus.capacity ?? "—"}
                       </span>
                     </div>
 
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">
-                        Latitude
-                      </span>
+                  </div>
 
-                      <span className="font-mono text-xs font-semibold">
-                        {location.latitude.toFixed(5)}
-                      </span>
-                    </div>
+                  {/* GPS COORDINATES */}
 
-                    <div className="flex justify-between">
-                      <span className="text-slate-500">
-                        Longitude
-                      </span>
+                  <div className="mt-3 rounded-xl bg-blue-50 p-3">
 
-                      <span className="font-mono text-xs font-semibold">
-                        {location.longitude.toFixed(5)}
-                      </span>
-                    </div>
+                    <p className="text-xs font-bold text-slate-500">
+                      CURRENT GPS LOCATION
+                    </p>
+
+                    <p className="mt-2 font-mono text-xs font-semibold text-slate-700">
+                      {Number(bus.latitude).toFixed(6)}
+                    </p>
+
+                    <p className="mt-1 font-mono text-xs font-semibold text-slate-700">
+                      {Number(bus.longitude).toFixed(6)}
+                    </p>
 
                   </div>
 
@@ -300,7 +380,7 @@ export default function StudentLiveMap({
 
                     Updated{" "}
                     {new Date(
-                      location.updated_at
+                      bus.updated_at
                     ).toLocaleTimeString()}
 
                   </div>
@@ -338,7 +418,9 @@ export default function StudentLiveMap({
               </p>
 
               <p className="font-bold text-green-600">
-                All systems operational
+                {validBuses.length > 0
+                  ? "Location Available"
+                  : "Waiting for GPS"}
               </p>
 
             </div>
@@ -357,10 +439,18 @@ export default function StudentLiveMap({
 
         <div className="flex items-center gap-2 rounded-full border border-white/70 bg-white/95 px-4 py-2.5 text-sm font-bold shadow-xl backdrop-blur">
 
-          <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-green-500" />
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${
+              validBuses.length > 0
+                ? "animate-pulse bg-green-500"
+                : "bg-amber-500"
+            }`}
+          />
 
           <span className="text-slate-700">
-            GPS Live
+            {validBuses.length > 0
+              ? "GPS Location Available"
+              : "GPS Waiting"}
           </span>
 
         </div>
@@ -371,7 +461,7 @@ export default function StudentLiveMap({
           NO BUSES
       ================================= */}
 
-      {locations.length === 0 && (
+      {validBuses.length === 0 && (
 
         <div className="absolute inset-0 z-[900] flex items-center justify-center bg-slate-100/80 backdrop-blur-sm">
 
