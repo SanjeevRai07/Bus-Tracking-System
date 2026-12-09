@@ -1,3 +1,4 @@
+
 "use client";
 
 import { ReactNode, useEffect, useState } from "react";
@@ -9,6 +10,22 @@ interface AdminLayoutProps {
   children: ReactNode;
 }
 
+function getRoleRedirect(role: string): string {
+  switch (role.toLowerCase()) {
+    case "driver":
+      return "/driver/dashboard";
+
+    case "student":
+      return "/student/dashboard";
+
+    case "admin":
+      return "/admin/dashboard";
+
+    default:
+      return "/";
+  }
+}
+
 export default function AdminLayout({
   children,
 }: AdminLayoutProps) {
@@ -18,14 +35,12 @@ export default function AdminLayout({
   const [mobileOpen, setMobileOpen] = useState(false);
   const [checkingAuth, setCheckingAuth] = useState(true);
 
-  // Admin login page is public
   const isLoginPage = pathname === "/admin/login";
 
   useEffect(() => {
     let mounted = true;
 
     async function checkAdminSession() {
-      // Do not protect the login page
       if (isLoginPage) {
         if (mounted) {
           setCheckingAuth(false);
@@ -36,46 +51,83 @@ export default function AdminLayout({
       setCheckingAuth(true);
 
       try {
+        // Verify current authenticated user
         const {
-          data: { session },
+          data: { user },
           error,
-        } = await supabase.auth.getSession();
+        } = await supabase.auth.getUser();
 
-        if (error) {
-          console.error(
-            "Admin session check error:",
-            error
-          );
-        }
+        if (!mounted) return;
 
-        // User is not logged in
-        if (!session?.user) {
+        if (error || !user) {
           router.replace("/admin/login");
           return;
         }
 
-        if (mounted) {
-          setCheckingAuth(false);
+        // IMPORTANT: Verify ADMIN role
+        const role = String(
+          user.app_metadata?.role ?? ""
+        ).toLowerCase();
+
+        if (role !== "admin") {
+          console.warn(
+            "Unauthorized Admin Panel access:",
+            role
+          );
+
+          router.replace(getRoleRedirect(role));
+          return;
         }
-      } catch (error) {
+
+        setCheckingAuth(false);
+      } catch (err) {
         console.error(
           "Admin authentication error:",
-          error
+          err
         );
 
-        router.replace("/admin/login");
+        if (mounted) {
+          router.replace("/admin/login");
+        }
       }
     }
 
     checkAdminSession();
 
+    // Monitor authentication changes
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(
+      (event, session) => {
+        if (!mounted) return;
+
+        if (
+          event === "SIGNED_OUT" ||
+          !session?.user
+        ) {
+          setCheckingAuth(true);
+          router.replace("/admin/login");
+          return;
+        }
+
+        const role = String(
+          session.user.app_metadata?.role ?? ""
+        ).toLowerCase();
+
+        if (role !== "admin") {
+          router.replace(getRoleRedirect(role));
+        }
+      }
+    );
+
     return () => {
       mounted = false;
+      subscription.unsubscribe();
     };
   }, [isLoginPage, pathname, router]);
 
   // =====================================================
-  // LOGIN PAGE
+  // ADMIN LOGIN PAGE
   // =====================================================
 
   if (isLoginPage) {
@@ -83,7 +135,7 @@ export default function AdminLayout({
   }
 
   // =====================================================
-  // CHECKING SESSION
+  // CHECKING AUTHENTICATION
   // =====================================================
 
   if (checkingAuth) {
@@ -100,7 +152,7 @@ export default function AdminLayout({
           </h1>
 
           <p className="mt-2 text-sm text-slate-500">
-            Checking admin session...
+            Verifying administrator access...
           </p>
 
           <div className="mx-auto mt-5 h-2 w-48 overflow-hidden rounded-full bg-slate-200">
@@ -119,14 +171,10 @@ export default function AdminLayout({
   return (
     <div className="min-h-screen bg-slate-100">
 
-      {/* SIDEBAR */}
-
       <AdminSidebar
         mobileOpen={mobileOpen}
         onClose={() => setMobileOpen(false)}
       />
-
-      {/* MAIN CONTENT */}
 
       <div className="min-h-screen lg:pl-[280px]">
 
