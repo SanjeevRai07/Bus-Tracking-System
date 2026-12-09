@@ -12,10 +12,6 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import LiveMap from "@/components/maps/LiveMap";
 
-// ============================================================
-// TYPES
-// ============================================================
-
 type Bus = {
   id: string;
   bus_number: string;
@@ -40,7 +36,6 @@ type LiveLocation = {
   latitude: number;
   longitude: number;
   updated_at: string;
-  is_tracking: boolean;
 };
 
 type LiveBus = {
@@ -53,10 +48,6 @@ type LiveBus = {
   updatedAt: string;
 };
 
-// ============================================================
-// CONFIG
-// ============================================================
-
 const LIVE_TIMEOUT_MS = 3 * 60 * 1000;
 
 // ============================================================
@@ -64,16 +55,10 @@ const LIVE_TIMEOUT_MS = 3 * 60 * 1000;
 // ============================================================
 
 function isLocationLive(
-  location: LiveLocation | undefined,
+  updatedAt: string,
   now: number
 ): boolean {
-  if (!location || location.is_tracking !== true) {
-    return false;
-  }
-
-  const timestamp = new Date(
-    location.updated_at
-  ).getTime();
+  const timestamp = new Date(updatedAt).getTime();
 
   if (!Number.isFinite(timestamp)) {
     return false;
@@ -98,9 +83,7 @@ function formatTime(value: string): string {
   });
 }
 
-function getStatusClass(
-  status: string | null
-): string {
+function getStatusClass(status: string | null): string {
   const value = (status ?? "").toLowerCase();
 
   if (
@@ -123,13 +106,11 @@ function getStatusClass(
 }
 
 // ============================================================
-// COMPONENT
+// ADMIN DASHBOARD
 // ============================================================
 
 export default function AdminDashboard() {
   const router = useRouter();
-
-  // STATE
 
   const [buses, setBuses] = useState<Bus[]>([]);
   const [drivers, setDrivers] = useState<Driver[]>([]);
@@ -144,7 +125,7 @@ export default function AdminDashboard() {
   const requestInFlightRef = useRef(false);
 
   // ==========================================================
-  // LOAD DASHBOARD DATA
+  // LOAD DATA
   // ==========================================================
 
   const loadDashboardData = useCallback(
@@ -153,26 +134,35 @@ export default function AdminDashboard() {
 
       requestInFlightRef.current = true;
 
-      if (showLoading) {
-        setLoading(true);
-      }
+      if (showLoading) setLoading(true);
 
       try {
         setError("");
 
         const {
-          data: { session },
-          error: sessionError,
-        } = await supabase.auth.getSession();
+          data: { user },
+          error: authError,
+        } = await supabase.auth.getUser();
 
-        if (sessionError) {
-          throw new Error(
-            `Authentication check failed: ${sessionError.message}`
-          );
+        if (authError) throw authError;
+
+        if (!user) {
+          router.replace("/admin/login");
+          return;
         }
 
-        if (!session?.user) {
-          router.replace("/admin/login");
+        const role = String(
+          user.app_metadata?.role ?? ""
+        ).toLowerCase();
+
+        if (role !== "admin") {
+          router.replace(
+            role === "driver"
+              ? "/driver/dashboard"
+              : role === "student"
+              ? "/student/dashboard"
+              : "/admin/login"
+          );
           return;
         }
 
@@ -182,7 +172,6 @@ export default function AdminDashboard() {
           routesResult,
           locationsResult,
         ] = await Promise.all([
-          // BUSES
           supabase
             .from("buses")
             .select(
@@ -192,7 +181,6 @@ export default function AdminDashboard() {
               ascending: true,
             }),
 
-          // DRIVERS
           supabase
             .from("drivers")
             .select("id,full_name")
@@ -200,7 +188,6 @@ export default function AdminDashboard() {
               ascending: true,
             }),
 
-          // ROUTES
           supabase
             .from("routes")
             .select("id,route_name")
@@ -208,11 +195,13 @@ export default function AdminDashboard() {
               ascending: true,
             }),
 
-          // GPS LOCATIONS
+          // IMPORTANT:
+          // No is_tracking dependency.
+          // Driver already saves coordinates and updated_at.
           supabase
             .from("live_locations")
             .select(
-              "bus_id,latitude,longitude,updated_at,is_tracking"
+              "bus_id,latitude,longitude,updated_at"
             ),
         ]);
 
@@ -231,7 +220,6 @@ export default function AdminDashboard() {
             latitude: Number(location.latitude),
             longitude: Number(location.longitude),
             updated_at: location.updated_at,
-            is_tracking: Boolean(location.is_tracking),
           }))
         );
       } catch (err) {
@@ -259,7 +247,7 @@ export default function AdminDashboard() {
   }, [loadDashboardData]);
 
   // ==========================================================
-  // CLOCK + AUTOMATIC SYNC
+  // CLOCK + BACKUP SYNC
   // ==========================================================
 
   useEffect(() => {
@@ -303,13 +291,13 @@ export default function AdminDashboard() {
 
           if (!busId) return;
 
+          // Driver stopped GPS: remove marker immediately.
           if (payload.eventType === "DELETE") {
             setLocations((current) =>
               current.filter(
                 (location) => location.bus_id !== busId
               )
             );
-
             return;
           }
 
@@ -326,20 +314,19 @@ export default function AdminDashboard() {
             latitude: Number(newRow.latitude),
             longitude: Number(newRow.longitude),
             updated_at: newRow.updated_at,
-            is_tracking: Boolean(newRow.is_tracking),
           };
 
           setLocations((current) => {
-            const existingIndex = current.findIndex(
+            const exists = current.some(
               (location) => location.bus_id === busId
             );
 
-            if (existingIndex === -1) {
+            if (!exists) {
               return [...current, nextLocation];
             }
 
-            return current.map((location, index) =>
-              index === existingIndex
+            return current.map((location) =>
+              location.bus_id === busId
                 ? nextLocation
                 : location
             );
@@ -385,7 +372,7 @@ export default function AdminDashboard() {
   // ==========================================================
 
   const driversMap = useMemo(() => {
-    return new Map<string, Driver>(
+    return new Map(
       drivers.map((driver) => [
         driver.id,
         driver,
@@ -394,7 +381,7 @@ export default function AdminDashboard() {
   }, [drivers]);
 
   const routesMap = useMemo(() => {
-    return new Map<string, RouteItem>(
+    return new Map(
       routes.map((route) => [
         route.id,
         route,
@@ -403,7 +390,7 @@ export default function AdminDashboard() {
   }, [routes]);
 
   const locationsMap = useMemo(() => {
-    return new Map<string, LiveLocation>(
+    return new Map(
       locations.map((location) => [
         location.bus_id,
         location,
@@ -412,7 +399,7 @@ export default function AdminDashboard() {
   }, [locations]);
 
   // ==========================================================
-  // LIVE BUS LIST
+  // ONLY CURRENT DRIVER LOCATIONS
   // ==========================================================
 
   const liveBuses = useMemo<LiveBus[]>(() => {
@@ -420,12 +407,16 @@ export default function AdminDashboard() {
       .map((bus) => {
         const location = locationsMap.get(bus.id);
 
-        if (!isLocationLive(location, now)) {
+        // No location or outdated location = no map marker
+        if (
+          !location ||
+          !isLocationLive(location.updated_at, now)
+        ) {
           return null;
         }
 
-        const latitude = Number(location!.latitude);
-        const longitude = Number(location!.longitude);
+        const latitude = Number(location.latitude);
+        const longitude = Number(location.longitude);
 
         if (
           !Number.isFinite(latitude) ||
@@ -453,7 +444,7 @@ export default function AdminDashboard() {
           longitude,
           driverName: driver?.full_name ?? null,
           routeName: route?.route_name ?? null,
-          updatedAt: location!.updated_at,
+          updatedAt: location.updated_at,
         };
       })
       .filter(
@@ -486,6 +477,7 @@ export default function AdminDashboard() {
   const totalDrivers = drivers.length;
   const totalRoutes = routes.length;
 
+  // Exactly matches the map markers.
   const liveBusCount = liveBuses.length;
 
   // ==========================================================
@@ -512,7 +504,7 @@ export default function AdminDashboard() {
   }
 
   // ==========================================================
-  // LOADING SCREEN
+  // LOADING
   // ==========================================================
 
   if (loading) {
@@ -568,7 +560,7 @@ export default function AdminDashboard() {
               type="button"
               onClick={handleRefresh}
               disabled={refreshing}
-              className="rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-slate-700 shadow-sm transition hover:bg-slate-50 disabled:opacity-50"
             >
               {refreshing ? "Refreshing..." : "↻ Refresh"}
             </button>
@@ -587,26 +579,19 @@ export default function AdminDashboard() {
 
         {error && (
           <div className="mb-6 rounded-2xl border border-red-200 bg-red-50 p-5">
-            <div className="flex items-start gap-3">
-              <div className="text-xl">⚠️</div>
+            <p className="font-black text-red-700">
+              Dashboard Error
+            </p>
 
-              <div>
-                <p className="font-black text-red-700">
-                  Dashboard Error
-                </p>
-
-                <p className="mt-1 break-words text-sm text-red-600">
-                  {error}
-                </p>
-              </div>
-            </div>
+            <p className="mt-1 break-words text-sm text-red-600">
+              {error}
+            </p>
           </div>
         )}
 
-        {/* STATISTICS */}
+        {/* STATS */}
 
         <section className="grid gap-5 sm:grid-cols-2 xl:grid-cols-5">
-
           <StatCard
             icon="🚌"
             label="Total Buses"
@@ -653,15 +638,12 @@ export default function AdminDashboard() {
             iconClass="bg-emerald-50"
             valueClass="text-emerald-600"
           />
-
         </section>
 
         {/* LIVE MAP */}
 
         <section className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-
           <div className="mb-5 flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-
             <div>
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-xl font-black text-slate-900">
@@ -675,7 +657,7 @@ export default function AdminDashboard() {
               </div>
 
               <p className="mt-1 text-sm text-slate-500">
-                Driver GPS positions are displayed here automatically.
+                Only currently active driver locations are displayed.
               </p>
             </div>
 
@@ -685,10 +667,9 @@ export default function AdminDashboard() {
               </p>
 
               <p className="text-xs font-bold text-slate-500">
-                buses GPS ON
+                buses currently online
               </p>
             </div>
-
           </div>
 
           <div className="overflow-hidden rounded-2xl">
@@ -697,13 +678,11 @@ export default function AdminDashboard() {
               heightClassName="h-[620px]"
             />
           </div>
-
         </section>
 
-        {/* BUS OVERVIEW - GPS COLUMN REMOVED */}
+        {/* BUS OVERVIEW - NO GPS COLUMN */}
 
         <section className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-
           <div className="mb-6">
             <h2 className="text-xl font-black text-slate-900">
               Bus Overview
@@ -728,12 +707,9 @@ export default function AdminDashboard() {
             </div>
           ) : (
             <div className="overflow-x-auto">
-
               <table className="w-full min-w-[750px]">
-
                 <thead>
                   <tr className="border-b border-slate-200 text-left">
-
                     <th className="px-3 pb-4 text-xs font-black uppercase tracking-wide text-slate-400">
                       Bus
                     </th>
@@ -757,7 +733,6 @@ export default function AdminDashboard() {
                     <th className="px-3 pb-4 text-xs font-black uppercase tracking-wide text-slate-400">
                       Last Update
                     </th>
-
                   </tr>
                 </thead>
 
@@ -778,34 +753,23 @@ export default function AdminDashboard() {
                         key={bus.id}
                         className="border-b border-slate-100 last:border-0"
                       >
-
-                        {/* BUS */}
-
                         <td className="px-3 py-5">
                           <span className="font-black text-[#005BAC]">
                             {bus.bus_number}
                           </span>
                         </td>
 
-                        {/* DRIVER */}
-
                         <td className="px-3 py-5 text-sm font-semibold text-slate-700">
                           {driver?.full_name ?? "Not assigned"}
                         </td>
-
-                        {/* ROUTE */}
 
                         <td className="px-3 py-5 text-sm font-semibold text-slate-700">
                           {route?.route_name ?? "Not assigned"}
                         </td>
 
-                        {/* CAPACITY */}
-
                         <td className="px-3 py-5 text-sm font-semibold text-slate-600">
                           {bus.capacity ?? "—"}
                         </td>
-
-                        {/* BUS STATUS */}
 
                         <td className="px-3 py-5">
                           <span
@@ -817,24 +781,18 @@ export default function AdminDashboard() {
                           </span>
                         </td>
 
-                        {/* LAST UPDATE */}
-
                         <td className="px-3 py-5 text-xs font-medium text-slate-500">
                           {location
                             ? formatTime(location.updated_at)
                             : "—"}
                         </td>
-
                       </tr>
                     );
                   })}
                 </tbody>
-
               </table>
-
             </div>
           )}
-
         </section>
 
       </div>
@@ -865,7 +823,6 @@ function StatCard({
 }) {
   return (
     <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
-
       <div className="flex items-center justify-between">
         <div
           className={`flex h-12 w-12 items-center justify-center rounded-2xl text-2xl ${iconClass}`}
@@ -889,7 +846,6 @@ function StatCard({
       >
         {value}
       </p>
-
     </div>
   );
 }
